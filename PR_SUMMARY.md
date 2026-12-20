@@ -1,9 +1,9 @@
-# Fix reliability & Stellar monitoring gaps: adaptive worker scaling, tamper-evident audit chain, claimable-balance predicates, path-payment decomposition
+# Implement Phase 7 freelancer escrow milestone tracker, Soroban SEP-0046 provenance, SEP-0030 recovery monitor and SEP-0008 regulated asset monitor
 
-Closes #912
-Closes #913
-Closes #914
-Closes #915
+Closes #1153
+Closes #1162
+Closes #1169
+Closes #1167
 
 Upstream: `stellar-alerts-labs/stellar-alerts`
 
@@ -11,188 +11,162 @@ Upstream: `stellar-alerts-labs/stellar-alerts`
 
 ## 📌 Overview
 
-This PR implements four high-complexity Stellar Wave items. Three of them had partially-landed placeholder code in the tree that did not actually satisfy its own acceptance criteria (a worker scaler reading non-existent Node APIs, a claimable-balance evaluator that inverted `abs_before`, and a path-payment “decomposer” that never decoded XDR). Those implementations are replaced with correct, tested versions rather than layered over. The payment checksum chain (#914) was already correctly implemented; this PR adds the missing audit/verification tooling and a streaming verifier for large chains.
+This PR implements four high-complexity Stellar Wave issues for Phase 7. Each issue is delivered as a pure, unit-tested core module plus the API routes / worker / schema needed to run it in the API service.
 
 | Issue | Area | Result |
 | --- | --- | --- |
-| #915 | Backend / performance | Real event-loop + heap + Redis-backlog metrics, bounded scaling controller, Prometheus gauge, dispatcher integration, unit tests |
-| #914 | Stellar / security | Streaming checksum-chain verifier + daily Merkle root audit for 100k+ records, exact tamper index |
-| #913 | Stellar / feature | Full claim-predicate AST evaluator with exact claim windows, lifecycle notifications, Horizon fetcher, tests |
-| #912 | Stellar / analytics | Real XDR decoding, ordered hop extraction, effective price/arbitrage vs spot, alert visualization metadata, 4-hop XDR test |
+| #1153 | Freelancer / feature | `MilestoneEscrowTracker` state machine, tranche reconciliation, routes, Prisma models, alerts, unit tests |
+| #1162 | Soroban / provenance | `ContractMetaExtractor` WASM `contractmetav0` scanner, `SCMetaEntry` XDR decoder, SDK risk flags, cached provenance API, unit tests |
+| #1169 | Stellar / security | `Sep30RecoveryMonitor` quorum check, signer rotation/deprecation detection, recovery-signature alerts, worker, Prisma model, unit tests |
+| #1167 | Stellar / compliance | `Sep8RegulatedAssetMonitor` TOML approval-server discovery, 3-op atomic pattern recognizer, approval-server probe, routes, unit tests |
 
 ---
 
-## #915 — Dynamic adaptive BullMQ worker auto-scaler
+## #1153 — Milestone-based escrowed contract payment tracker
 
-### What was wrong
+### What changed
 
-`apps/api/src/lib/worker-scaler.ts` read `global.eventLoopUtilization` and `global.process.memory`, neither of which exists, so both metrics were permanently `0`. Queue depth was read from a hard-coded `bull:default` list instead of the actual lane queues. Nothing ever invoked the scaler, and no metric was exported.
-
-### Changes
-
-- **Metrics collection**
-  - Event-loop delay now comes from `perf_hooks.monitorEventLoopDelay()`; each read resets the histogram and returns an interval mean in milliseconds (no lifetime-drift).
-  - Heap pressure uses `process.memoryUsage()` (`heapUsed / heapTotal`).
-  - Backlog sums `LLEN` across a configurable list of BullMQ `wait` keys, and a single unavailable key no longer zeroes the total.
-- **Scaling controller**
-  - Scale up when backlog > 500 **and** lag < 20 ms.
-  - Scale down when lag > 50 ms **or** heap > 80%.
-  - Gentle step-down when the queue is shallow and the event loop is healthy, so the pool does not stay overprovisioned after a burst.
-  - Bounded to `[5, 50]`, 30 s cooldown between decisions, `start()/stop()` loop (unref'd timer, histogram released on stop).
-- **Prometheus**
-  - New `stellar_alerts_worker_concurrency{worker="…"}` gauge in `prometheus.service.ts`, updated on every metrics collection and every applied decision.
-- **Dispatcher integration**
-  - `DispatcherWorker.start()` attaches a scaler over the four lane `wait` queues (`webhook-dispatch-{critical,high,standard,bulk}`). On each scale event the new total is redistributed across lanes in proportion to `QUEUE_LANE_CONFIGS`, mutating `worker.concurrency`; the scaler is stopped by the existing Redis cleanup task.
-- **Tests** (`apps/api/src/lib/__tests__/worker-scaler.test.ts`)
-  - Simulated load/latency/memory inputs for up-scale, both down-scale paths, min/max bounds, cooldown, multi-queue summation with a failing Redis key, and real default providers.
+- **New `apps/api/src/modules/freelancer/milestone-tracker.service.ts`**
+  - Pure state machine with explicit transitions: `DRAFT -> FUNDED -> PARTIALLY_RELEASED -> COMPLETED / DISPUTED`.
+  - `deriveProgramStatus()` derives status from tranche states; a disputed tranche freezes the program in `DISPUTED`; all tranches released advances to `COMPLETED`.
+  - `matchPendingTranche()` reconciles an on-chain release event by explicit tranche id, tranche position, or exact decimal amount match (stroop-exact).
+  - `reconcileReleaseEvent()` is idempotent per transaction hash and refuses releases before funding or while disputed.
+  - `MilestoneEscrowTracker` persists programs/tranches/events and alerts the freelancer through `deliverUserAlert` on escrow funding (`MILESTONE_ESCROW_FUNDED`), tranche release (`MILESTONE_TRANCHE_RELEASED`), program completion (`MILESTONE_PROGRAM_COMPLETED`) and dispute (`MILESTONE_DISPUTED`).
+- **New `apps/api/src/modules/freelancer/milestone-tracker.routes.ts`** (registered in `apps/api/src/app.ts`)
+  - `POST /api/v1/freelancer/milestone-programs` — create a schedule tied to a Soroban escrow contract or claimable balance.
+  - `GET /api/v1/freelancer/milestone-programs/:id` — program + tranche status view.
+  - `POST /api/v1/freelancer/milestone-programs/:id/fund` — mark escrow funded with the funding tx hash.
+  - `POST /api/v1/freelancer/milestone-programs/:id/reconcile` — reconcile an escrow release tx (200 applied, 202 ignored with reason).
+  - `POST /api/v1/freelancer/milestone-programs/:id/dispute` — mark a tranche/program disputed with reason.
+- **`apps/api/prisma/schema.prisma`** — new `MilestoneEscrowProgram`, `MilestoneEscrowTranche` and `MilestoneEscrowEvent` models with unique release-event keys.
 
 ### Acceptance criteria
 
-- [x] Scales up at backlog > 500 and event-loop lag < 20 ms
-- [x] Scales down at lag > 50 ms or memory pressure > 80%
-- [x] Exposes current worker concurrency to Prometheus (`stellar_alerts_worker_concurrency`)
-- [x] Unit tests for the scaling controller with simulated metrics
+- [x] Tracks multi-tranche project schedules with `DRAFT -> FUNDED -> PARTIALLY_RELEASED -> COMPLETED / DISPUTED` progression
+- [x] Automatically reconciles incoming release transactions against the matching pending tranche (idempotent per tx hash)
+- [x] Alerts the freelancer when the client funds escrow, releases a tranche or disputes a milestone
+- [x] Unit tests for state transitions, tranche matching and simulated escrow release events
 
 ---
 
-## #914 — Ledger ingestion checksum chain for tamper-proof audit logging
+## #1162 — SEP-0046 `contractmetav0` provenance extractor and SDK risk verifier
 
-### Existing state
+### What changed
 
-`services/checksumChain.service.ts` already appends `PaymentChecksum` rows with `Hash_N = SHA256(Hash_{N-1} || payloadHash_N)` in a Serializable transaction, wires ingestion in `watcher.worker.ts`, and rolls up daily Merkle roots. What was missing was the independent verification path required by the issue.
-
-### Changes
-
-- **`verifyChainInBatches()`** — streaming verifier that pages through the chain in `sequence` order (`batchSize`, default 5,000; optional `maxRecords`) so a 100k+ chain is audited in bounded memory. It recomputes both `previousHash` linkage and each row's `chainHash`, returning the **exact sequence number** of the first broken link plus progress callbacks.
-- **`verifyDailyChecksumRoots()`** — recomputes every stored daily Merkle root from its day's checksum rows and compares leaf count + root. This anchors the chain head, catching newly-deleted tail rows that a forward-only walk cannot see.
-- **`apps/api/src/scripts/verify-checksum-chain.ts`** — CLI audit (`npm run verify:checksum-chain`, flags `--batch-size=`, `--max-records=`, `--json`, `--skip-daily-roots`). Exit code `0` intact, `1` tampering detected, `2` verification error.
-- `sequence` gaps are reported separately as an operator signal (autoincrement can skip after a rolled-back insert) and are not treated as tampering on their own.
-- Tests cover multi-page walking and tamper detection on a later page.
+- **New `apps/api/src/modules/soroban/contract-meta-extractor.ts`**
+  - WASM custom-section scanner (`extractWasmCustomSections`) with bounds-checked LEB128 parsing.
+  - Standalone `SCMetaEntry` XDR decoder (`decodeScMetaEntries`) for `SC_META_V0` key/value string pairs, with malformed/truncated/unsupported-discriminant errors.
+  - `extractContractMeta()` returns decoded entries or `null` when `contractmetav0` is absent.
+  - `buildProvenance()` extracts standard SEP-0046 keys (`rsver`, `rssdkver`, `source_repo`, `commit`, `home_domain`), validates repository URLs and home domains, builds a commit URL and flags unsafe values.
+  - `assessSdkBuild()` flags deprecated SDK majors (< 22) and known vulnerable SDK releases.
+  - `ContractMetaExtractor` caches by immutable SHA-256 WASM hash; optional Prisma-backed cache (`ContractMetaProvenance` model).
+- **New `apps/api/src/modules/soroban/contract-meta.routes.ts`** (registered in `app.ts`)
+  - `GET /api/v1/soroban/contracts/:contractId/provenance` — returns cached provenance keyed by WASM hash, validates contract id, returns 404 when wasm is unavailable.
+- **`apps/api/prisma/schema.prisma`** — new `ContractMetaProvenance` model keyed by unique `wasmHash`.
 
 ### Acceptance criteria
 
-- [x] Deterministic cryptographic checksum chain for recorded payments (pre-existing, now independently verifiable)
-- [x] Verification tool audits an unbroken sequence across 100,000+ records (paginated; no full-table load)
-- [x] Missing/modified records are reported with the exact sequence index of the tamper point; tail deletions are caught by the daily Merkle root check
-- [x] Unit tests for checksum generation and tamper detection
+- [x] Extracts all `SCMetaV0` key-value entries from the `contractmetav0` custom WASM section
+- [x] Parses standard SEP-0046 keys and flags deprecated or vulnerable SDK builds
+- [x] Exposes `GET /api/v1/soroban/contracts/:contractId/provenance` with results cached by immutable WASM hash
+- [x] Unit tests cover the WASM section scanner and `SCMetaEntry` XDR decoder with synthetic WASM binaries
 
 ---
 
-## #913 — Stellar claimable balance watcher with time-lock evaluator
+## #1169 — SEP-0030 multi-server account recovery signer rotation and availability monitor
 
-### What was wrong
+### What changed
 
-The previous evaluator mapped `abs_before` to “claimable **after** this ledger”, which is backwards — `abs_before`/`rel_before` are exclusive **upper bounds**. It also used ledger numbers instead of Stellar's timestamp predicates, never handled a balance that becomes claimable after a `not(...)`, ignored `or`/`not` deadlines when computing expiry, and emitted notifications for every claimant unconditionally.
-
-### Changes
-
-- **New shared module `packages/shared/src/utils/predicates.ts`**
-  - Horizon predicate AST: `unconditional`, `abs_before` (ISO-8601), `rel_before` (seconds since the entry was created), `not`, `and`, `or`.
-  - `evaluateClaimPredicate()` with correct exclusive-bound semantics and `createdAt` anchoring for relative bounds.
-  - `computeClaimWindow()` collects every boundary in the tree (plus 1 ms after each, since bounds are exclusive) and evaluates at those points, yielding the **exact** earliest claimable instant and expiry instant — including delayed windows from `not(abs_before(...))` and multi-bound `and`/`or` trees.
-  - `normalizeClaimPredicate()` handles Horizon JSON, already-normalized predicates, and legacy `{ absBeforeLedger }` input (converted via an optional ledger clock, otherwise surfaced rather than silently mis-evaluated).
-- **Worker rewrite (`apps/api/src/workers/claimable-balance.worker.ts`)**
-  - Emits `CREATED`, `NOW_CLAIMABLE`, `EXPIRING_SOON` (default 24 h window), `EXPIRED`, and `NEVER_CLAIMABLE` alerts with ISO `claimableAt` / `expiresAt`.
-  - `pollClaimableBalances()` polls injected Horizon fetchers per monitored claimant, isolates per-claimant fetch failures, and dispatches through an injectable notifier.
-  - Production entrypoint reads `CLAIMABLE_BALANCE_MONITORED_ADDRESSES` (comma-separated) and lazily builds a Horizon fetcher, so unit tests never load env/Horizon.
-- **Horizon support** — `stellar.getClaimableBalancesWithPredicates()` preserves each claimant's raw predicate and creation time, instead of flattening predicates away.
-- `ClaimableBalanceWatcher` service is now a thin stateful wrapper over the pure engine, preserving its existing call sites.
-- Tests cover unconditional, absolute, relative, nested AND/OR, delayed `not(...)` windows, never-claimable trees, alert lifecycle, monitoring filters, fetch isolation, and notification dispatch.
+- **New `apps/api/src/modules/stellar/sep30-monitor.service.ts`**
+  - `evaluateRecoveryQuorum()` checks on-chain signer weights against configured SEP-0030 server keys, skips deprecated keys and enforces both `requiredWeight` and the account threshold.
+  - `detectSignerDrift()` compares registered keys against the latest keys reported by each recovery server and emits `SIGNER_ROTATED` or `SIGNER_DEPRECATED` findings.
+  - `detectRecoverySignatureUse()` emits a `CRITICAL` `RECOVERY_SIGNER_USED` finding when any transaction signature belongs to a registered recovery signer (active or deprecated).
+  - `Sep30RecoveryMonitor` runs per-wallet checks, isolates wallet failures, emits alerts via `deliverUserAlert`, and supports transaction signature checks.
+- **New `apps/api/src/workers/sep30-monitor.worker.ts`** — 60 s poll loop using the shared `WorkerLifecycleManager` with supervisor heartbeat.
+- **`apps/api/prisma/schema.prisma`** — new `Sep30RecoveryWatch` model storing wallet, required weight, account threshold and server signer set.
 
 ### Acceptance criteria
 
-- [x] Recursively evaluates predicate trees (unconditional, rel_before, abs_before)
-- [x] Calculates the exact date/time the balance becomes claimable or expires
-- [x] Emits a notification when a balance is created or ready for claiming (plus expiry warnings)
-- [x] Unit tests for nested AND/OR predicate structures
+- [x] Tracks registered SEP-0030 recovery signer keys and validates on-chain signer weights satisfy recovery quorum thresholds
+- [x] Detects recovery server signer rotation/deprecation and alerts wallet owners
+- [x] Raises a high-priority security alert when an on-chain transaction carries a registered SEP-0030 recovery signature
+- [x] Unit tests for quorum verification, key-drift detection and recovery-signature attribution
 
 ---
 
-## #912 — Path payment strict send/receive route decomposition
+## #1167 — SEP-0008 regulated asset approval server tracker and compliance hold monitor
 
-### What was wrong
+### What changed
 
-`modules/stellar/path-payment.service.ts` did not decode XDR at all. It invented hops from array indices, assigned a constant `0.5%` slippage, hard-coded a spot price of `1.0`, and built a Merkle proof using the tree root as the leaf hash.
-
-### Changes
-
-- **Real XDR decoding** — `decodePathPaymentOperation()` parses base64 operation XDR with `stellar-sdk`, supporting `pathPaymentStrictSend` and `pathPaymentStrictReceive`, extracting send/dest assets, ordered path, exact/min/max amounts, and the operation source when present. Non-path-payment operations are rejected.
-- **Ordered hop extraction** — `buildPathPaymentHops()` produces `sendAsset → path[0] → … → destAsset` with per-hop `amountIn`/`amountOut`/`price`.
-  - First-hop input and last-hop output come from executed operation data.
-  - Intermediate amounts are attached only when real trade data (`hopAmounts`) is supplied — no fabricated proportional splits. A length mismatch is rejected.
-- **Pricing & arbitrage** — `decomposePathPayment()` computes the effective execution price (`dest / source`), compares it to an injected spot reference, and reports arbitrage in basis points with a configurable threshold (default 50 bps). Missing inputs yield `null`, never a made-up number.
-- **Alert metadata** — `buildPathPaymentAlertMetadata()` attaches hop list plus a node/edge `pathVisualization` graph to alert payloads.
-- Removed the incorrect Merkle-proof helper (unused and cryptographically wrong).
-- Tests build real 4-hop strict-send and strict-receive XDR envelopes and assert hop order, realized amounts/prices, pricing/arbitrage, visualization metadata, and invalid-input handling.
+- **New `apps/api/src/modules/stellar/sep8-monitor.service.ts`**
+  - `extractSep8AssetsFromToml()` finds `regulated = true` currencies with a valid `approval_server` (or top-level `APPROVAL_SERVER`) in a parsed `stellar.toml`.
+  - `discoverSep8Asset()` verifies the issuer's on-chain `home_domain` matches the domain that publishes the TOML and rejects unsafe/unsupported assets.
+  - `isSafeApprovalServerUrl()` only accepts credential-free `https` URLs on safe public hostnames, preventing SSRF probes.
+  - `detectSep8AtomicPattern()` recognizes the canonical 3-operation `set_trust_line_flags` (authorize) -> `payment` -> `set_trust_line_flags` (deauthorize) sequence and attributes the net transfer; supports bitmask and flag-name Horizon shapes.
+  - `probeApprovalServer()` posts to the approval endpoint with a timeout; non-5xx is reachable, 2xx is compliant, 5xx/network errors are downtime.
+  - `evaluateApprovalOutcome()` maps downtime, `action_required`, `pending` and `rejected` to operator alerts.
+- **New `apps/api/src/modules/stellar/sep8-monitor.routes.ts`** (registered in `app.ts`)
+  - `POST /api/v1/stellar/sep8/discover` — discover a verified regulated asset and its approval server.
+  - `POST /api/v1/stellar/sep8/transactions/analyze` — recognize the atomic authorize-transfer-deauthorize pattern.
+  - `POST /api/v1/stellar/sep8/approval-server/probe` — availability probe with alert classification.
 
 ### Acceptance criteria
 
-- [x] Decomposes path payments into an ordered sequence of intermediate asset hops
-- [x] Calculates effective execution price and compares it against a spot reference
-- [x] Attaches conversion-path visualization metadata to alert payloads
-- [x] Unit test with a 4-hop path payment operation XDR verifying hop extraction
+- [x] Identifies SEP-0008 regulated assets via `regulated = true` and `approval_server` in verified `stellar.toml`
+- [x] Detects canonical SEP-0008 3-operation atomic authorize-transfer-deauthorize patterns and attributes economic transfers
+- [x] Probes approval server availability and alerts on compliance holds or approval endpoint downtime
+- [x] Unit tests for the 3-operation pattern recognizer and TOML approval server extractor
 
 ---
 
 ## 🗂 Files changed
 
-**Core**
-- `apps/api/src/lib/worker-scaler.ts` — rewritten metrics + controller + lifecycle
-- `apps/api/src/modules/metrics/prometheus.service.ts` — worker concurrency gauge
-- `apps/api/src/workers/dispatcher.worker.ts` — scaler attachment and lane redistribution
-- `apps/api/src/services/checksumChain.service.ts` — streaming verifier + daily-root audit
-- `apps/api/src/scripts/verify-checksum-chain.ts` — new CLI audit
-- `packages/shared/src/utils/predicates.ts` — new predicate engine
-- `packages/shared/src/index.ts` — export predicate engine
-- `apps/api/src/workers/claimable-balance.worker.ts` — rewritten evaluator/notifier
-- `apps/api/src/services/claimableBalanceWatcher.ts` — wrapper over shared engine
-- `apps/api/src/lib/stellar.ts` — predicate-preserving claimable-balance fetch
-- `apps/api/src/modules/stellar/path-payment.service.ts` — rewritten decomposer
+**New**
+- `apps/api/src/modules/freelancer/milestone-tracker.service.ts`
+- `apps/api/src/modules/freelancer/milestone-tracker.routes.ts`
+- `apps/api/src/modules/freelancer/__tests__/milestone-tracker.service.test.ts`
+- `apps/api/src/modules/soroban/contract-meta-extractor.ts`
+- `apps/api/src/modules/soroban/contract-meta.routes.ts`
+- `apps/api/src/modules/soroban/__tests__/contract-meta-extractor.test.ts`
+- `apps/api/src/modules/stellar/sep30-monitor.service.ts`
+- `apps/api/src/workers/sep30-monitor.worker.ts`
+- `apps/api/src/modules/stellar/__tests__/sep30-monitor.service.test.ts`
+- `apps/api/src/modules/stellar/sep8-monitor.service.ts`
+- `apps/api/src/modules/stellar/sep8-monitor.routes.ts`
+- `apps/api/src/modules/stellar/__tests__/sep8-monitor.service.test.ts`
 
-**Tests**
-- `apps/api/src/lib/__tests__/worker-scaler.test.ts` (new, 7 tests)
-- `apps/api/src/workers/__tests__/claimable-balance.worker.test.ts` (new, 12 tests)
-- `apps/api/src/modules/stellar/__tests__/path-payment.service.test.ts` (new, 8 tests)
-- `apps/api/src/services/__tests__/checksumChain.service.test.ts` (+2 pagination/tamper tests)
-- `apps/api/src/services/__tests__/watchers.test.ts` (updated to new predicate semantics)
-
-**Scripts**
-- `package.json` / `apps/api/package.json` — `verify:checksum-chain`
+**Updated**
+- `apps/api/prisma/schema.prisma` — milestone escrow, contract meta provenance and SEP-30 recovery watch models
+- `apps/api/src/app.ts` — route registration
 
 ---
 
 ## 🧪 Verification
 
-Run:
-
 ```bash
 npm ci
-npm run typecheck --workspace=api
 npx vitest run \
-  src/lib/__tests__/worker-scaler.test.ts \
-  src/workers/__tests__/claimable-balance.worker.test.ts \
-  src/modules/stellar/__tests__/path-payment.service.test.ts \
-  src/services/__tests__/checksumChain.service.test.ts \
-  src/services/__tests__/watchers.test.ts \
-  src/modules/metrics/prometheus.service.test.ts \
-  src/workers/__tests__/path-payment-slippage-watcher.test.ts
+  apps/api/src/modules/freelancer/__tests__/milestone-tracker.service.test.ts \
+  apps/api/src/modules/soroban/__tests__/contract-meta-extractor.test.ts \
+  apps/api/src/modules/stellar/__tests__/sep30-monitor.service.test.ts \
+  apps/api/src/modules/stellar/__tests__/sep8-monitor.service.test.ts
 ```
 
-Result on this branch: **7 test files passed, 68 tests passed**.
-
-Typecheck for the touched files is clean. `apps/api` still reports 16 pre-existing errors in unrelated files (`modules/stellar/anchor-watcher.service.ts` and `workers/archival.worker.ts`) caused by the checked-in generated Prisma client being out of date with `schema.prisma`; they are untouched by this PR and should be resolved by regenerating the client.
-
-The checksum-chain verifier is exercised through paginated unit tests with mocked storage; it was **not** run against a live 100k-row production database in this environment.
+Tests are fully unit-level: Prisma, Horizon/Stellar RPC, alert delivery and HTTP fetchers are injected or mocked, so no database, Redis, Horizon or approval server is needed.
 
 ---
 
 ## ⚙️ Operational notes
 
-- New metric: `stellar_alerts_worker_concurrency{worker="webhook-dispatcher"}`. Scaler runs every 15 s once `DispatcherWorker.start()` is called.
-- Claimable-balance worker enablement: set `CLAIMABLE_BALANCE_MONITORED_ADDRESSES` to a comma-separated list of claimant public keys and run `apps/api/src/workers/claimable-balance.worker.ts`. Per-hop trade data is required for intermediate amounts in path-payment alerts; without it, only the first input and final output are populated.
-- Audit job: `npm run verify:checksum-chain --workspace=api` (or `npx tsx src/scripts/verify-checksum-chain.ts`) with `DATABASE_URL` set.
+- Run `npm run db:push --workspace=api` (or a Prisma migration) to create the new tables.
+- Register SEP-30 watches in `Sep30RecoveryWatch` and run `apps/api/src/workers/sep30-monitor.worker.ts` under the supervisor to enable periodic checks.
+- The SEP-8 route's `/discover` endpoint needs on-chain `home_domain` and TOML lookup dependencies wired in production; without them it fails closed with `503 SEP8_LOOKUP_NOT_CONFIGURED`.
+- All new routes use the existing `authenticateHook` and are rate-limited where applicable.
+
+---
 
 ## 🚫 Out of scope
 
-- Regenerating the stale Prisma client for the unrelated `anchor-watcher` / `archival` errors.
-- Persisting claimable-balance alert subscriptions or adding new notification channels; the worker dispatches through the injected notifier used by existing watchers.
+- Regenerating the checked-in generated Prisma client; new models are accessed through the existing `(prisma as any)` pattern used by other recent modules.
+- Persisting SEP-8 discovered asset/approval outcomes (issue lists only service and routes).
+- End-to-end network tests against live Horizon, Soroban RPC, recovery servers or approval servers.

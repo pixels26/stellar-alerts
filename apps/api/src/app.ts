@@ -50,6 +50,9 @@ import { authTreeRoutes } from "./modules/soroban/auth-tree.routes";
 import { footprintContentionRoutes } from "./modules/soroban/footprint-contention.routes";
 import { protocolStatusRoutes } from "./modules/stellar/protocol-status.routes";
 import { preflightRoutes } from "./modules/soroban/preflight-sim.routes";
+import { contractMetaRoutes } from "./modules/soroban/contract-meta.routes";
+import { milestoneTrackerRoutes } from "./modules/freelancer/milestone-tracker.routes";
+import { sep8MonitorRoutes } from "./modules/stellar/sep8-monitor.routes";
 import { workspaceRoutes } from "./modules/workspaces/workspace.routes";
 import { settlementRoutes } from "./modules/merchant/settlement.routes";
 import { AdaptiveLoadShedder, loadShedderMiddleware } from "./middleware/load-shedder.middleware";
@@ -280,6 +283,9 @@ export const buildApp = async () => {
   app.register(footprintContentionRoutes);
   app.register(protocolStatusRoutes);
   app.register(preflightRoutes);
+  app.register(contractMetaRoutes);
+  app.register(milestoneTrackerRoutes);
+  app.register(sep8MonitorRoutes);
 
   return app;
 };

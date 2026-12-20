@@ -1379,3 +1379,104 @@ model ThreatIntelMatch {
   @@index([walletId, createdAt])
   @@index([workspaceId, createdAt])
 }
+
+// ── Milestone-Based Escrowed Contract Payment Tracker (#1153) ───────────────
+//
+// Links off-chain project milestone schedules to an on-chain escrow contract
+// or claimable balance. `status`: DRAFT | FUNDED | PARTIALLY_RELEASED |
+// COMPLETED | DISPUTED. Tranches advance PENDING -> RELEASED (or DISPUTED)
+// when a matching escrow release transaction is reconciled.
+model MilestoneEscrowProgram {
+  id                 String                    @id @default(cuid())
+  workspaceId        String
+  freelancerId       String
+  clientId           String?
+  title              String?
+  escrowContractId   String?
+  claimableBalanceId String?
+  asset              String
+  totalAmount        String
+  status             String                    @default("DRAFT")
+  fundedTxHash       String?
+  fundedAt           DateTime?
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
+  milestones         MilestoneEscrowTranche[]
+  events             MilestoneEscrowEvent[]
+
+  @@index([workspaceId])
+  @@index([freelancerId])
+  @@index([escrowContractId])
+  @@index([claimableBalanceId])
+}
+
+model MilestoneEscrowTranche {
+  id             String                  @id @default(cuid())
+  programId      String
+  program        MilestoneEscrowProgram  @relation(fields: [programId], references: [id], onDelete: Cascade)
+  position       Int
+  title          String
+  amount         String
+  status         String                  @default("PENDING")
+  releasedTxHash String?
+  releasedAt     DateTime?
+  disputedAt     DateTime?
+  disputeReason  String?
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  @@unique([programId, position])
+  @@index([programId, status])
+}
+
+model MilestoneEscrowEvent {
+  id        String                 @id @default(cuid())
+  programId String
+  program   MilestoneEscrowProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  txHash    String
+  type      String
+  amount    String?
+  trancheId String?
+  ledgerSeq Int?
+  createdAt DateTime               @default(now())
+
+  @@unique([programId, txHash, type])
+  @@index([programId, createdAt])
+}
+
+// ── SEP-0046 contract metadata provenance cache (#1162) ─────────────────────
+//
+// One row per immutable WASM hash, holding the decoded contractmetav0
+// key-value entries and the computed provenance assessment.
+model ContractMetaProvenance {
+  id         String   @id @default(cuid())
+  contractId String
+  wasmHash   String   @unique
+  entries    Json
+  provenance Json
+  flagged    Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([contractId])
+}
+
+// ── SEP-0030 recovery signer watches (#1169) ────────────────────────────────
+model Sep30RecoveryWatch {
+  id              String    @id @default(cuid())
+  userId          String
+  walletPublicKey String
+  label           String?
+  requiredWeight  Int
+  accountThreshold Int?
+  servers         Json
+  lastStatus      String?
+  lastCheckedAt   DateTime?
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([userId, walletPublicKey])
+  @@index([walletPublicKey])
+  @@index([isActive])
+}
